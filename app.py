@@ -4,11 +4,20 @@ import pandas as pd
 import plotly.express as px
 from scipy.stats import ttest_ind
 from pathlib import Path
+import unicodedata
 
 # ==========================================
 # CONFIGURACIÓN DE LA PÁGINA
 # ==========================================
 
+def normalizar_departamento(nombre):
+    nombre = str(nombre).strip().upper()
+
+    return "".join(
+        caracter
+        for caracter in unicodedata.normalize("NFD", nombre)
+        if unicodedata.category(caracter) != "Mn"
+    )
 st.set_page_config(
     page_title="Calidad del aire en Colombia",
     page_icon="🌎",
@@ -49,13 +58,15 @@ def cargar_datos():
 
     aire = aire[aire["Promedio_num"] >= 0].copy()
 
+    registros_antes = len(aire)
+    aire = aire.drop_duplicates().copy()
+    duplicados = registros_antes - len(aire)
     aire["Año_num"] = aire["Año_num"].astype(int)
 
     aire["Departamento"] = (
         aire["Nombre del Departamento"]
         .fillna("SIN INFORMACIÓN")
-        .str.strip()
-        .str.upper()
+        .apply(normalizar_departamento)
     )
 
     aire["Nivel_PM10"] = pd.qcut(
@@ -64,15 +75,33 @@ def cargar_datos():
         labels=["Bajo", "Medio", "Alto"]
     )
 
-    return aire
+    return aire, duplicados
 
 
 try:
-    aire = cargar_datos()
+    aire, duplicados = cargar_datos()
 
 except Exception as error:
     st.error(f"Error al cargar los datos: {error}")
     st.stop()
+
+if aire.empty:
+    st.error("No hay registros válidos de PM10.")
+    st.stop()
+
+antioquia = aire.loc[aire["Departamento"] == "ANTIOQUIA", "Promedio_num"]
+bogota = aire.loc[aire["Departamento"] == "BOGOTA, D.C.", "Promedio_num"]
+estadistico, p_valor = (ttest_ind(antioquia, bogota, equal_var=False)
+                        if min(len(antioquia), len(bogota)) >= 2 else (float("nan"), float("nan")))
+
+def conclusion_temporal(tabla):
+    inicio, fin = tabla.iloc[0], tabla.iloc[-1]
+    if len(tabla) == 1:
+        return f"En {int(inicio.Año_num)} el promedio fue {inicio.Promedio_num:.2f} µg/m³."
+    cambio = fin.Promedio_num - inicio.Promedio_num
+    return (f"Entre {int(inicio.Año_num)} y {int(fin.Año_num)}, el promedio pasó de "
+            f"{inicio.Promedio_num:.2f} a {fin.Promedio_num:.2f} µg/m³ "
+            f"(cambio: {cambio:+.2f} µg/m³). La cobertura de estaciones puede variar.")
 
 # ==========================================
 # FILTROS INTERACTIVOS
@@ -179,15 +208,16 @@ col4.metric(
     datos["Departamento"].nunique()
 )
 
+st.caption(f"Se eliminaron {duplicados:,} filas duplicadas del conjunto válido. La desviación estándar indica cuánto suelen variar las mediciones respecto al promedio: un valor mayor refleja mayor dispersión.")
 st.divider()
 
 # ==========================================
 # PESTAÑAS
 # ==========================================
 
-tab1, tab2, tab3, tab4 = st.tabs([
-    "📋 Exploración de datos",
+tab2, tab1, tab3, tab4 = st.tabs([
     "📊 Visualizaciones",
+    "📋 Exploración de datos",
     "📈 Validación estadística",
     "💡 Hallazgos"
 ])
@@ -221,7 +251,7 @@ with tab1:
 
     st.dataframe(
         tabla,
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
@@ -268,50 +298,11 @@ with tab2:
 
         fig1.update_traces(line_color="#0D9488")
 
-        st.plotly_chart(fig1, use_container_width=True)
+        st.plotly_chart(fig1, width="stretch")
 
         st.caption(
-            "La cobertura de estaciones puede variar entre años."
+            conclusion_temporal(tendencia)
         )
-
-        izquierda, derecha = st.columns(2)
-
-        # GRÁFICO 2: Distribución
-
-        with izquierda:
-
-            fig2 = px.box(
-                datos,
-                y="Promedio_num",
-                points="outliers",
-                title="Distribución de las concentraciones de PM10",
-                labels={
-                    "Promedio_num": "PM10 (µg/m³)"
-                },
-                color_discrete_sequence=["#0D9488"]
-            )
-
-            st.plotly_chart(fig2, use_container_width=True)
-
-        # GRÁFICO 3: Correlación
-
-        with derecha:
-
-            fig3 = px.scatter(
-                datos,
-                x="Promedio_num",
-                y="Mediana_num",
-                color="Nivel_PM10",
-                opacity=0.6,
-                title="Relación entre promedio y mediana",
-                labels={
-                    "Promedio_num": "Promedio PM10",
-                    "Mediana_num": "Mediana PM10",
-                    "Nivel_PM10": "Nivel relativo"
-                }
-            )
-
-            st.plotly_chart(fig3, use_container_width=True)
 
         # GRÁFICO 4: Comparación departamental
 
@@ -334,32 +325,84 @@ with tab2:
             color_continuous_scale="Teal"
         )
 
-        st.plotly_chart(fig4, use_container_width=True)
+        st.plotly_chart(fig4, width="stretch")
 
-        # GRÁFICO 5: Distribución por niveles
+        primero = departamentos_pm10.iloc[0]
+        st.caption(f"Mayor promedio entre los departamentos seleccionados: {primero.Departamento}, con {primero.Promedio_num:.2f} µg/m³. No equivale a un ranking de riesgo de toda la población.")
 
-        fig5 = px.violin(
-            datos,
-            x="Nivel_PM10",
-            y="Máximo_num",
-            color="Nivel_PM10",
-            box=True,
-            title="Distribución de valores máximos por nivel relativo",
-            labels={
-                "Nivel_PM10": "Nivel relativo",
-                "Máximo_num": "Máximo PM10 (µg/m³)"
-            },
-            category_orders={
-                "Nivel_PM10": ["Bajo", "Medio", "Alto"]
-            }
-        )
+    st.subheader("Comparación Antioquia – Bogotá D.C.")
+    st.caption("Conjunto completo depurado; independiente de los filtros.")
+    comparacion = pd.DataFrame({"Departamento": ["Antioquia", "Bogotá D.C."],
+                                "Promedio": [antioquia.mean(), bogota.mean()]})
+    st.plotly_chart(px.bar(comparacion, x="Departamento", y="Promedio",
+                          color_discrete_sequence=["#0D9488"],
+                          labels={"Promedio": "PM10 (µg/m³)"}), width="stretch")
+    st.caption(f"Antioquia: {antioquia.mean():.2f}; Bogotá: {bogota.mean():.2f} µg/m³. Diferencia Bogotá menos Antioquia: {bogota.mean()-antioquia.mean():+.2f} µg/m³.")
+    if not datos.empty:
+        with st.expander("Gráficos complementarios"):
+            izquierda, derecha = st.columns(2)
 
-        st.plotly_chart(fig5, use_container_width=True)
+            # GRÁFICO 2: Distribución
 
-        st.caption(
-            "Los niveles Bajo, Medio y Alto corresponden "
-            "a terciles estadísticos, no a límites ambientales oficiales."
-        )
+            with izquierda:
+
+                fig2 = px.box(
+                    datos,
+                    y="Promedio_num",
+                    points="outliers",
+                    title="Distribución de las concentraciones de PM10",
+                    labels={
+                        "Promedio_num": "PM10 (µg/m³)"
+                    },
+                    color_discrete_sequence=["#0D9488"]
+                )
+
+                st.plotly_chart(fig2, width="stretch")
+
+            # GRÁFICO 3: Correlación
+
+            with derecha:
+
+                fig3 = px.scatter(
+                    datos,
+                    x="Promedio_num",
+                    y="Mediana_num",
+                    color="Nivel_PM10",
+                    opacity=0.6,
+                    title="Relación entre promedio y mediana",
+                    labels={
+                        "Promedio_num": "Promedio PM10",
+                        "Mediana_num": "Mediana PM10",
+                        "Nivel_PM10": "Nivel relativo"
+                    }
+                )
+
+                st.plotly_chart(fig3, width="stretch")
+
+            # GRÁFICO 5: Distribución por niveles
+
+            fig5 = px.violin(
+                datos,
+                x="Nivel_PM10",
+                y="Máximo_num",
+                color="Nivel_PM10",
+                box=True,
+                title="Distribución de valores máximos por nivel relativo",
+                labels={
+                    "Nivel_PM10": "Nivel relativo",
+                    "Máximo_num": "Máximo PM10 (µg/m³)"
+                },
+                category_orders={
+                    "Nivel_PM10": ["Bajo", "Medio", "Alto"]
+                }
+            )
+
+            st.plotly_chart(fig5, width="stretch")
+
+            st.caption(
+                "Los niveles Bajo, Medio y Alto corresponden "
+                "a terciles estadísticos, no a límites ambientales oficiales."
+            )
 
 # ==========================================
 # VALIDACIÓN ESTADÍSTICA
@@ -379,20 +422,6 @@ with tab3:
     st.info(
         "Esta prueba utiliza el conjunto completo de datos "
         "y no cambia con los filtros del panel lateral."
-    )
-
-    antioquia = aire[
-        aire["Departamento"] == "ANTIOQUIA"
-    ]["Promedio_num"]
-
-    bogota = aire[
-        aire["Departamento"] == "BOGOTÁ, D.C."
-    ]["Promedio_num"]
-
-    estadistico, p_valor = ttest_ind(
-        antioquia,
-        bogota,
-        equal_var=False
     )
 
     c1, c2, c3 = st.columns(3)
@@ -422,7 +451,11 @@ with tab3:
 
     st.write("Nivel de significancia: 0.05")
 
-    if p_valor < 0.05:
+    st.caption("El valor p indica qué tan compatibles son los resultados con la hipótesis de promedios iguales, bajo los supuestos de la prueba. Un valor pequeño aporta evidencia contra esa hipótesis; no es la probabilidad de que sea verdadera.")
+    st.caption(f"Registros: Antioquia {len(antioquia):,}; Bogotá {len(bogota):,}.")
+    if pd.isna(p_valor):
+        st.warning("No se pudo calcular una prueba válida con los datos disponibles.")
+    elif p_valor < 0.05:
 
         st.success(
             "La prueba identifica una diferencia "
@@ -459,6 +492,8 @@ with tab4:
         aire["Mediana_num"]
     )
 
+    tendencia_general = aire.groupby("Año_num")["Promedio_num"].mean().reset_index()
+    ranking = aire.groupby("Departamento")["Promedio_num"].mean().sort_values(ascending=False)
     st.subheader("¿Qué analicé?")
 
     st.write("""
@@ -476,8 +511,14 @@ with tab4:
     {aire['Promedio_num'].mean():.2f} µg/m³.
     Se identificó una asociación positiva entre el promedio
     y la mediana, con una correlación de {correlacion:.4f}.
-    También se observaron diferencias entre las mediciones
-    de Antioquia y Bogotá.
+    Se eliminaron {duplicados:,} filas duplicadas y se identificaron
+    {aire['Departamento'].nunique()} departamentos o categorías territoriales.
+    {conclusion_temporal(tendencia_general)}
+    El mayor promedio observado corresponde a {ranking.index[0]}
+    ({ranking.iloc[0]:.2f} µg/m³). Antioquia registró {antioquia.mean():.2f}
+    y Bogotá {bogota.mean():.2f} µg/m³. La diferencia fue de
+    {bogota.mean()-antioquia.mean():+.2f} µg/m³ (Bogotá menos Antioquia).
+    La desviación estándar fue de {aire['Promedio_num'].std():.2f} µg/m³.
     """)
 
     st.subheader("¿Qué significa?")
@@ -523,7 +564,8 @@ with tab4:
         }
     )
 
-    st.plotly_chart(fig6, use_container_width=True)
+    st.plotly_chart(fig6, width="stretch")
+    st.caption(conclusion_temporal(tendencia_general))
 
     # Visualización de apoyo 2
 
@@ -546,7 +588,8 @@ with tab4:
         }
     )
 
-    st.plotly_chart(fig7, use_container_width=True)
+    st.plotly_chart(fig7, width="stretch")
+    st.caption(f"Diferencia Bogotá menos Antioquia: {bogota.mean()-antioquia.mean():+.2f} µg/m³. La comparación no identifica las causas de la contaminación.")
 
 # ==========================================
 # PIE DE PÁGINA
